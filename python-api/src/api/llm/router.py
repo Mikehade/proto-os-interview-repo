@@ -368,14 +368,14 @@ async def ws_chat(
 
             try:
                 frame = WSIncomingMessage.model_validate_json(raw)
-            except Exception:
-                await websocket.send_text(
-                    WSOutgoingMessage(
-                        event="error",
-                        error="Invalid frame — expected JSON matching WSIncomingMessage.",
-                    ).model_dump_json()
-                )
-                continue
+            except ValidationError:
+                 await websocket.send_text(
+                     WSOutgoingMessage(
+                         event="error",
+                         error="Invalid frame — expected JSON matching WSIncomingMessage.",
+                     ).model_dump_json()
+                 )
+                 continue
 
             if frame.event == "ping":
                 await websocket.send_text(WSOutgoingMessage(event="pong").model_dump_json())
