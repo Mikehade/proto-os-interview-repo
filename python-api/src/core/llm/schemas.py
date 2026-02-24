@@ -25,7 +25,7 @@ class ChatRequest(BaseModel):
     Attributes:
         model:           Model identifier string (e.g. ``"openai/gpt-4o"``).
         messages:        Ordered list of conversation turns.
-        temperature:     Sampling temperature (0–2).
+        temperature:     Sampling temperature (0-2).
         max_tokens:      Maximum tokens to generate.
         stream:          Whether to stream the response.
         response_schema: Optional JSON Schema dict for structured outputs.

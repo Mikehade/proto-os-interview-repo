@@ -19,7 +19,7 @@ Pydantic's schema generation when combined with FastAPI + @inject.
 from typing import Annotated, AsyncGenerator
 
 from dependency_injector.wiring import Provide, inject
-from fastapi import APIRouter, Body, Depends, Query, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette import status
 
@@ -215,13 +215,11 @@ async def structured_chat_completion(
     model-specific and the default may not support the feature.
     """
     if not body.model:
-        from fastapi import HTTPException
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="model must be specified explicitly for structured output requests.",
         )
     if not body.schema_:
-        from fastapi import HTTPException
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="schema field is required for structured output requests.",
