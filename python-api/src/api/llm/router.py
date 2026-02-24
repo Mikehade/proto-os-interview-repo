@@ -394,6 +394,7 @@ async def ws_chat(
                 model = _resolve_model(frame.model, container)
 
                 if frame.stream:
+                    accumulated = []
                     async for chunk in consumer.stream(
                         messages=history,
                         model=model,
@@ -409,8 +410,11 @@ async def ws_chat(
                                 is_final=chunk.is_final,
                             ).model_dump_json()
                         )
+                        if not chunk.is_final:
+                            accumulated.append(chunk.delta)
                         if chunk.is_final:
                             break
+                    history.append({"role": "assistant", "content": "".join(accumulated)})
                 else:
                     response = await consumer.complete(
                         messages=history,

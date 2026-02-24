@@ -3,7 +3,7 @@
 # Run unit tests with pytest
 test:
 	@echo "🔍 Running tests..."
-	pytest -v
+	uv run pytest -v
 
 # Lint Python code using flake8
 lint:

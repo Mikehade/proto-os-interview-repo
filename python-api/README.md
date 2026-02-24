@@ -1,6 +1,6 @@
 # Proto OS — LLM API
 
-A production-ready FastAPI backend for LLM integrations, built around provider-agnostic abstractions and SOLID principles. Currently backed by [OpenRouter](https://openrouter.ai), but designed so swapping providers requires changing a single line.
+A production-ready FastAPI backend for LLM integrations, built around provider-agnostic abstractions and SOLID principles. Currently backed by [OpenRouter](https://openrouter.ai), but designed so swapping providers requires adding a new adapter and changing a single line in the DI container.
 
 ---
 
@@ -115,7 +115,7 @@ python-api/
 
 ### Prerequisites
 
-- Python 3.12+
+- Python 3.11+
 - Poetry
 - An [OpenRouter API key](https://openrouter.ai/keys)
 
@@ -210,6 +210,8 @@ data: {"id":"gen-abc","model":"openai/gpt-4o","delta":"","finish_reason":"stop",
 ```
 
 The final event always has `is_final: true` and an empty `delta`.
+
+> **Note:** `finish_reason` is forwarded from the upstream provider and may appear on the penultimate chunk before the synthetic `is_final: true` sentinel. Always use `is_final` — not `finish_reason` — to detect stream completion.
 
 ---
 
@@ -417,8 +419,14 @@ pytest
 pytest tests/unit/integrations/   # OpenRouterClient (respx HTTP mocks)
 pytest tests/unit/services/       # OpenRouterLLMService (AsyncMock client)
 pytest tests/unit/core/           # ChatCompletionConsumer (AsyncMock interface)
+pytest tests/unit/api/            # Router + exception handlers (TestClient)
 ```
 
+### Test dependencies
+
+```bash
+poetry add --group dev pytest-mock respx pytest-asyncio
+```
 
 ### How the layers are isolated
 
@@ -445,5 +453,11 @@ app.dependency_overrides[override_key] = lambda: mock_consumer
 **Why `dependency-injector` instead of FastAPI's built-in `Depends`?**  
 FastAPI's DI is request-scoped and closure-based. `dependency-injector` gives us a container with explicit singleton lifetimes, provider overrides in tests without monkey-patching, and a single place to see the entire object graph.
 
+**Why `from __future__ import annotations` is banned in `router.py` and `schemas.py`?**  
+That import makes all type annotations lazy `ForwardRef` strings. When `@inject` wraps route functions, FastAPI/Pydantic tries to resolve those annotations for OpenAPI schema generation — lazy refs cause `PydanticUserError`. The restriction is scoped only to files FastAPI inspects; all other files use `from __future__ import annotations` freely.
+
 **Why is `ChatCompletionConsumer` a separate class rather than calling `LLMInterface` directly from routes?**  
 Routers are transport concerns (HTTP status codes, headers, SSE format). Business logic (request construction, parameter defaults, streaming lifecycle) belongs in the consumer. This also means WebSocket and HTTP handlers share identical orchestration code with no duplication.
+
+**Why relative imports inside `integrations/openrouter/`?**  
+Using absolute imports like `from integrations.openrouter.exceptions import ...` inside the package re-enters `__init__.py` while it is still being initialised, causing a circular import. Relative imports (`from .exceptions import ...`) bypass `__init__.py` entirely. The public re-exports in `__init__.py` remain unchanged.

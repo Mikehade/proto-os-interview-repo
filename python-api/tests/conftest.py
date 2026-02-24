@@ -101,8 +101,8 @@ def models_response_payload():
 def model_endpoints_response_payload():
     return ModelEndpointsResponse(
         data=[
-            ModelEndpoint(name="OpenAI", context_length=128000),
-            ModelEndpoint(name="Azure", context_length=128000),
+            ModelEndpoint(context_length=128000),
+            ModelEndpoint(context_length=128000),
         ]
     )
 
@@ -118,7 +118,7 @@ def credits_response_payload():
 
 @pytest.fixture
 def stream_chunks():
-    """Two content chunks + a final empty chunk."""
+    """Two content chunks (no synthetic final sentinel — that is added by the service layer)."""
     def _make_chunk(content, finish_reason=None):
         return ChatCompletionChunk(
             id="chunk-1",

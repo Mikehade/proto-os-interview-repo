@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import os
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 import httpx
 
@@ -191,6 +191,11 @@ class OpenRouterClient:
                     "/chat/completions",
                     content=json.dumps(payload),
                 ) as resp:
+                    # On error, read the body first so _raise_for_status
+                    # can access response.json()/response.text without
+                    # raising httpx.ResponseNotRead.
+                    if resp.status_code >= 400:
+                        await resp.aread()
                     self._raise_for_status(resp)
                     async for line in resp.aiter_lines():
                         line = line.strip()
@@ -226,8 +231,7 @@ class OpenRouterClient:
             async with self._build_client() as client:
                 resp = await client.get("/generation", params={"id": generation_id})
             self._raise_for_status(resp)
-            # logger.info(f"get generation response: {resp.json().get('data', {})}")
-            return GenerationResponse.model_validate(resp.json().get('data', {}))
+            return GenerationResponse.model_validate(resp.json())
         except (OpenRouterAuthError, OpenRouterRateLimitError, OpenRouterAPIError):
             raise
         except httpx.TimeoutException as exc:
@@ -270,7 +274,6 @@ class OpenRouterClient:
             async with self._build_client() as client:
                 resp = await client.get(f"/models/{model_id}/endpoints")
             self._raise_for_status(resp)
-            # logger.info(f"list model endpoints response: {resp.json()}")
             return ModelEndpointsResponse.model_validate(resp.json())
         except (OpenRouterAuthError, OpenRouterRateLimitError, OpenRouterAPIError):
             raise

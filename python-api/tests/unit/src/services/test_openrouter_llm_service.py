@@ -1,353 +1,436 @@
 """
-Unit tests for OpenRouterLLMService.
+Unit tests for OpenRouterClient.
 
-The OpenRouterClient is mocked via AsyncMock so no HTTP calls are made.
-Tests verify correct translation between domain schemas and OpenRouter
-wire-format models.
+All HTTP calls are intercepted with respx so no real network requests
+are made. Tests focus on behavior: correct request construction, response
+parsing, and typed exception mapping.
 """
+import json
 import pytest
-from unittest.mock import AsyncMock, patch
+import respx
+import httpx
 
-from integrations.openrouter.exceptions import OpenRouterAPIError, OpenRouterAuthError
-from integrations.openrouter.models import (
-    ChatCompletionChunk,
-    ChatCompletionChoice,
-    ChatCompletionResponse,
-    CreditsResponse,
-    DeltaContent,
-    GenerationResponse,
-    MessageParam,
-    ModelEndpoint,
-    ModelEndpointsResponse,
-    ModelInfo,
-    ModelsResponse,
-    StreamChoice,
-    UsageStats,
+from integrations.openrouter.client import OpenRouterClient
+from integrations.openrouter.exceptions import (
+    OpenRouterAPIError,
+    OpenRouterAuthError,
+    OpenRouterRateLimitError,
+    OpenRouterTimeoutError,
 )
-from src.core.llm.schemas import ChatMessage, ChatRequest, StreamChunk
-from src.infrastructure.services.llm import OpenRouterLLMService
-
-
-def _make_chat_request(
-    model="openai/gpt-4o",
-    content="Hello",
-    response_schema=None,
-    extra=None,
-):
-    return ChatRequest(
-        model=model,
-        messages=[ChatMessage(role="user", content=content)],
-        response_schema=response_schema,
-        extra=extra or {},
-    )
-
-
-def _make_or_response(content="Hi!", finish_reason="stop"):
-    return ChatCompletionResponse(
-        id="gen-1",
-        model="openai/gpt-4o",
-        choices=[
-            ChatCompletionChoice(
-                index=0,
-                message=MessageParam(role="assistant", content=content),
-                finish_reason=finish_reason,
-            )
-        ],
-        usage=UsageStats(prompt_tokens=5, completion_tokens=3, total_tokens=8),
-    )
-
-
-def _make_stream_chunk(content, finish_reason=None):
-    return ChatCompletionChunk(
-        id="chunk-1",
-        model="openai/gpt-4o",
-        choices=[
-            StreamChoice(
-                index=0,
-                delta=DeltaContent(content=content),
-                finish_reason=finish_reason,
-            )
-        ],
-    )
+from integrations.openrouter.models import (
+    ChatCompletionRequest,
+    CompletionRequest,
+    MessageParam,
+)
 
 
 # ---------------------------------------------------------------------------
 # Initialization
 # ---------------------------------------------------------------------------
 
-class TestOpenRouterLLMServiceInitialization:
-    """Test suite for service initialization."""
+class TestOpenRouterClientInitialization:
+    """Test suite for OpenRouterClient initialization."""
 
-    def test_stores_injected_client(self, mock_openrouter_client):
-        """Should store the injected client."""
-        service = OpenRouterLLMService(client=mock_openrouter_client)
-        assert service._client is mock_openrouter_client
+    def test_initializes_with_explicit_api_key(self, api_key):
+        """Should store the provided API key."""
+        client = OpenRouterClient(api_key=api_key)
+        assert client._api_key == api_key
 
+    def test_initializes_with_env_variable(self, monkeypatch, api_key):
+        """Should read API key from environment when not passed explicitly."""
+        monkeypatch.setenv("OPENROUTER_API_KEY", api_key)
+        client = OpenRouterClient()
+        assert client._api_key == api_key
 
-# ---------------------------------------------------------------------------
-# _build_request (static helper)
-# ---------------------------------------------------------------------------
-
-class TestBuildRequest:
-    """Test suite for the internal _build_request helper."""
-
-    def test_maps_messages_correctly(self):
-        request = _make_chat_request(content="Test")
-        result = OpenRouterLLMService._build_request(request, stream=False)
-        assert result.messages[0].role == "user"
-        assert result.messages[0].content == "Test"
-
-    def test_sets_stream_flag(self):
-        request = _make_chat_request()
-        assert OpenRouterLLMService._build_request(request, stream=True).stream is True
-        assert OpenRouterLLMService._build_request(request, stream=False).stream is False
-
-    def test_builds_response_format_when_schema_provided(self):
-        schema = {"type": "object", "properties": {"answer": {"type": "string"}}}
-        request = _make_chat_request(response_schema=schema)
-        result = OpenRouterLLMService._build_request(request, stream=False)
-        assert result.response_format is not None
-        assert result.response_format["type"] == "json_schema"
-        assert result.response_format["json_schema"]["schema"] == schema
-        assert result.response_format["json_schema"]["strict"] is True
-
-    def test_response_format_is_none_when_no_schema(self):
-        request = _make_chat_request()
-        result = OpenRouterLLMService._build_request(request, stream=False)
-        assert result.response_format is None
-
-    def test_passes_extra_body(self):
-        request = _make_chat_request(extra={"top_k": 50})
-        result = OpenRouterLLMService._build_request(request, stream=False)
-        assert result.extra_body == {"top_k": 50}
-
-    def test_extra_body_is_none_when_empty_extra(self):
-        request = _make_chat_request(extra={})
-        result = OpenRouterLLMService._build_request(request, stream=False)
-        assert result.extra_body is None
-
-
-# ---------------------------------------------------------------------------
-# chat
-# ---------------------------------------------------------------------------
-
-class TestOpenRouterLLMServiceChat:
-    """Test suite for the chat method."""
-
-    @pytest.mark.asyncio
-    async def test_returns_chat_response(self, llm_service, mock_openrouter_client):
-        """Should map OpenRouter response to domain ChatResponse."""
-        mock_openrouter_client.chat_completion.return_value = _make_or_response("Hi!")
-        result = await llm_service.chat(_make_chat_request())
-        assert result.id == "gen-1"
-        assert result.content == "Hi!"
-        assert result.finish_reason == "stop"
-
-    @pytest.mark.asyncio
-    async def test_maps_usage_stats(self, llm_service, mock_openrouter_client):
-        """Should correctly map token usage."""
-        mock_openrouter_client.chat_completion.return_value = _make_or_response()
-        result = await llm_service.chat(_make_chat_request())
-        assert result.prompt_tokens == 5
-        assert result.completion_tokens == 3
-        assert result.total_tokens == 8
-
-    @pytest.mark.asyncio
-    async def test_returns_empty_content_when_no_choices(self, llm_service, mock_openrouter_client):
-        """Should return empty string content when choices list is empty."""
-        response = ChatCompletionResponse(
-            id="gen-empty", model="openai/gpt-4o", choices=[]
-        )
-        mock_openrouter_client.chat_completion.return_value = response
-        result = await llm_service.chat(_make_chat_request())
-        assert result.content == ""
-        assert result.finish_reason is None
-
-    @pytest.mark.asyncio
-    async def test_returns_zero_tokens_when_no_usage(self, llm_service, mock_openrouter_client):
-        """Should default token counts to 0 when usage is None."""
-        response = ChatCompletionResponse(
-            id="gen-1", model="openai/gpt-4o",
-            choices=[
-                ChatCompletionChoice(
-                    index=0,
-                    message=MessageParam(role="assistant", content="Hi"),
-                    finish_reason="stop",
-                )
-            ],
-            usage=None,
-        )
-        mock_openrouter_client.chat_completion.return_value = response
-        result = await llm_service.chat(_make_chat_request())
-        assert result.prompt_tokens == 0
-        assert result.total_tokens == 0
-
-    @pytest.mark.asyncio
-    async def test_raw_contains_response_dump(self, llm_service, mock_openrouter_client):
-        """Should include the raw provider response in the result."""
-        or_resp = _make_or_response()
-        mock_openrouter_client.chat_completion.return_value = or_resp
-        result = await llm_service.chat(_make_chat_request())
-        assert result.raw == or_resp.model_dump()
-
-    @pytest.mark.asyncio
-    async def test_reraises_openrouter_error(self, llm_service, mock_openrouter_client):
-        """Should re-raise OpenRouterError without wrapping."""
-        mock_openrouter_client.chat_completion.side_effect = OpenRouterAuthError("bad key")
+    def test_raises_auth_error_when_no_key(self, monkeypatch):
+        """Should raise OpenRouterAuthError when no key is available."""
+        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
         with pytest.raises(OpenRouterAuthError):
-            await llm_service.chat(_make_chat_request())
+            OpenRouterClient(api_key="")
 
-    @pytest.mark.asyncio
-    async def test_reraises_unexpected_exception(self, llm_service, mock_openrouter_client):
-        """Should propagate unexpected exceptions."""
-        mock_openrouter_client.chat_completion.side_effect = RuntimeError("unexpected")
-        with pytest.raises(RuntimeError):
-            await llm_service.chat(_make_chat_request())
+    def test_strips_trailing_slash_from_base_url(self, api_key):
+        """Should normalise base URL by stripping trailing slashes."""
+        client = OpenRouterClient(api_key=api_key, base_url="https://example.com/api/")
+        assert not client._base_url.endswith("/")
+
+    def test_stores_custom_timeout(self, api_key):
+        """Should store a custom timeout value."""
+        client = OpenRouterClient(api_key=api_key, timeout=30.0)
+        assert client._timeout == 30.0
+
+    def test_headers_contain_authorization(self, openrouter_client, api_key):
+        """Authorization header should use Bearer scheme."""
+        headers = openrouter_client._headers()
+        assert headers["Authorization"] == f"Bearer {api_key}"
+
+    def test_headers_contain_content_type(self, openrouter_client):
+        """Content-Type header should be application/json."""
+        headers = openrouter_client._headers()
+        assert headers["Content-Type"] == "application/json"
 
 
 # ---------------------------------------------------------------------------
-# stream
+# _raise_for_status
 # ---------------------------------------------------------------------------
 
-class TestOpenRouterLLMServiceStream:
-    """Test suite for the stream method."""
+class TestRaiseForStatus:
+    """Test suite for HTTP status → exception mapping."""
 
-    async def _collect(self, service, request):
-        chunks = []
-        async for chunk in service.stream(request):
-            chunks.append(chunk)
-        return chunks
+    def _mock_response(self, status_code: int, body: dict | None = None):
+        content = json.dumps(body or {}).encode()
+        return httpx.Response(status_code, content=content)
 
-    def _mock_stream(self, mock_client, raw_chunks):
-        async def _gen(*args, **kwargs):
-            for c in raw_chunks:
-                yield c
-        mock_client.stream_chat_completion.return_value = _gen()
+    def test_200_does_not_raise(self, openrouter_client):
+        resp = self._mock_response(200)
+        openrouter_client._raise_for_status(resp)  # should not raise
 
-    @pytest.mark.asyncio
-    async def test_yields_stream_chunks(self, llm_service, mock_openrouter_client):
-        """Should yield StreamChunk objects for each SSE event."""
-        raw = [_make_stream_chunk("Hello"), _make_stream_chunk(" world", "stop")]
-        self._mock_stream(mock_openrouter_client, raw)
-        chunks = await self._collect(llm_service, _make_chat_request())
-        # 2 content chunks + 1 final sentinel
-        assert len(chunks) == 3
-        assert chunks[0].delta == "Hello"
-        assert chunks[1].delta == " world"
+    def test_401_raises_auth_error(self, openrouter_client):
+        with pytest.raises(OpenRouterAuthError) as exc_info:
+            openrouter_client._raise_for_status(self._mock_response(401))
+        assert exc_info.value.status_code == 401
 
-    @pytest.mark.asyncio
-    async def test_final_chunk_has_is_final_true(self, llm_service, mock_openrouter_client):
-        """Last yielded chunk should have is_final=True."""
-        raw = [_make_stream_chunk("Hi", "stop")]
-        self._mock_stream(mock_openrouter_client, raw)
-        chunks = await self._collect(llm_service, _make_chat_request())
-        assert chunks[-1].is_final is True
+    def test_429_raises_rate_limit_error(self, openrouter_client):
+        with pytest.raises(OpenRouterRateLimitError) as exc_info:
+            openrouter_client._raise_for_status(self._mock_response(429))
+        assert exc_info.value.status_code == 429
 
-    @pytest.mark.asyncio
-    async def test_final_chunk_has_empty_delta(self, llm_service, mock_openrouter_client):
-        """Sentinel final chunk should have empty delta."""
-        raw = [_make_stream_chunk("Hi", "stop")]
-        self._mock_stream(mock_openrouter_client, raw)
-        chunks = await self._collect(llm_service, _make_chat_request())
-        assert chunks[-1].delta == ""
+    def test_400_raises_api_error(self, openrouter_client):
+        body = {"error": {"message": "Bad request"}}
+        with pytest.raises(OpenRouterAPIError) as exc_info:
+            openrouter_client._raise_for_status(self._mock_response(400, body))
+        assert exc_info.value.status_code == 400
+        assert "Bad request" in str(exc_info.value)
 
-    @pytest.mark.asyncio
-    async def test_non_final_chunks_have_is_final_false(self, llm_service, mock_openrouter_client):
-        """All but last chunk should have is_final=False."""
-        raw = [_make_stream_chunk("A"), _make_stream_chunk("B", "stop")]
-        self._mock_stream(mock_openrouter_client, raw)
-        chunks = await self._collect(llm_service, _make_chat_request())
-        for chunk in chunks[:-1]:
-            assert chunk.is_final is False
+    def test_500_raises_api_error(self, openrouter_client):
+        with pytest.raises(OpenRouterAPIError) as exc_info:
+            openrouter_client._raise_for_status(self._mock_response(500))
+        assert exc_info.value.status_code == 500
 
-    @pytest.mark.asyncio
-    async def test_handles_empty_stream(self, llm_service, mock_openrouter_client):
-        """Should yield nothing when the stream is empty."""
-        self._mock_stream(mock_openrouter_client, [])
-        chunks = await self._collect(llm_service, _make_chat_request())
-        assert chunks == []
+    def test_error_message_falls_back_to_text(self, openrouter_client):
+        """Should use raw text when error body is not parseable JSON."""
+        resp = httpx.Response(400, content=b"plain error text")
+        with pytest.raises(OpenRouterAPIError) as exc_info:
+            openrouter_client._raise_for_status(resp)
+        assert "plain error text" in str(exc_info.value)
 
-    @pytest.mark.asyncio
-    async def test_handles_null_delta_content(self, llm_service, mock_openrouter_client):
-        """Should treat null delta content as empty string."""
-        chunk = ChatCompletionChunk(
-            id="c1", model="openai/gpt-4o",
-            choices=[StreamChoice(index=0, delta=DeltaContent(content=None))]
+
+# ---------------------------------------------------------------------------
+# chat_completion
+# ---------------------------------------------------------------------------
+
+class TestChatCompletion:
+    """Test suite for chat_completion method."""
+
+    def _request(self):
+        return ChatCompletionRequest(
+            model="openai/gpt-4o",
+            messages=[MessageParam(role="user", content="Hello")],
         )
-        self._mock_stream(mock_openrouter_client, [chunk])
-        chunks = await self._collect(llm_service, _make_chat_request())
-        assert chunks[0].delta == ""
+
+    def _response_body(self):
+        return {
+            "id": "gen-abc",
+            "model": "openai/gpt-4o",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "Hi!"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+        }
 
     @pytest.mark.asyncio
-    async def test_reraises_openrouter_error(self, llm_service, mock_openrouter_client):
-        async def _raise(*args, **kwargs):
-            raise OpenRouterAPIError("stream error")
-            yield  # make it an async generator
-        mock_openrouter_client.stream_chat_completion = _raise
+    @respx.mock
+    async def test_returns_chat_completion_response(self, openrouter_client):
+        """Should parse a 200 response into ChatCompletionResponse."""
+        respx.post("https://openrouter.ai/api/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=self._response_body())
+        )
+        result = await openrouter_client.chat_completion(self._request())
+        assert result.id == "gen-abc"
+        assert result.choices[0].message.content == "Hi!"
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_enforces_stream_false(self, openrouter_client):
+        """Should always set stream=False in the payload."""
+        route = respx.post("https://openrouter.ai/api/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=self._response_body())
+        )
+        req = self._request()
+        req.stream = True  # caller tries to enable streaming
+        await openrouter_client.chat_completion(req)
+        sent_body = json.loads(route.calls[0].request.content)
+        assert sent_body["stream"] is False
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_raises_auth_error_on_401(self, openrouter_client):
+        respx.post("https://openrouter.ai/api/v1/chat/completions").mock(
+            return_value=httpx.Response(401)
+        )
+        with pytest.raises(OpenRouterAuthError):
+            await openrouter_client.chat_completion(self._request())
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_raises_rate_limit_error_on_429(self, openrouter_client):
+        respx.post("https://openrouter.ai/api/v1/chat/completions").mock(
+            return_value=httpx.Response(429)
+        )
+        with pytest.raises(OpenRouterRateLimitError):
+            await openrouter_client.chat_completion(self._request())
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_raises_api_error_on_500(self, openrouter_client):
+        respx.post("https://openrouter.ai/api/v1/chat/completions").mock(
+            return_value=httpx.Response(500, json={"error": {"message": "Server error"}})
+        )
         with pytest.raises(OpenRouterAPIError):
-            await self._collect(llm_service, _make_chat_request())
+            await openrouter_client.chat_completion(self._request())
+
+    @pytest.mark.asyncio
+    async def test_raises_timeout_error_on_timeout(self, openrouter_client, mocker):
+        """Should wrap httpx.TimeoutException as OpenRouterTimeoutError."""
+        mocker.patch.object(
+            openrouter_client, "_build_client",
+            side_effect=httpx.TimeoutException("timed out")
+        )
+        with pytest.raises(OpenRouterTimeoutError):
+            await openrouter_client.chat_completion(self._request())
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_includes_authorization_header(self, openrouter_client, api_key):
+        """Should send the correct Authorization header."""
+        route = respx.post("https://openrouter.ai/api/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=self._response_body())
+        )
+        await openrouter_client.chat_completion(self._request())
+        assert route.calls[0].request.headers["authorization"] == f"Bearer {api_key}"
 
 
 # ---------------------------------------------------------------------------
-# list_models
+# completion
 # ---------------------------------------------------------------------------
 
-class TestOpenRouterLLMServiceListModels:
-    """Test suite for list_models method."""
+class TestCompletion:
+    """Test suite for text completion method."""
+
+    def _request(self):
+        return CompletionRequest(model="openai/gpt-4o", prompt="Say hello")
+
+    def _response_body(self):
+        return {
+            "id": "cmpl-1",
+            "model": "openai/gpt-4o",
+            "choices": [{"text": "Hello!", "index": 0, "finish_reason": "stop"}],
+        }
 
     @pytest.mark.asyncio
-    async def test_returns_list_of_dicts(self, llm_service, mock_openrouter_client, models_response_payload):
-        mock_openrouter_client.list_models.return_value = models_response_payload
-        result = await llm_service.list_models()
-        assert isinstance(result, list)
-        assert result[0]["id"] == "openai/gpt-4o"
+    @respx.mock
+    async def test_returns_completion_response(self, openrouter_client):
+        respx.post("https://openrouter.ai/api/v1/completions").mock(
+            return_value=httpx.Response(200, json=self._response_body())
+        )
+        result = await openrouter_client.completion(self._request())
+        assert result.id == "cmpl-1"
+        assert result.choices[0].text == "Hello!"
 
     @pytest.mark.asyncio
-    async def test_returns_empty_list_when_no_models(self, llm_service, mock_openrouter_client):
-        mock_openrouter_client.list_models.return_value = ModelsResponse(data=[])
-        result = await llm_service.list_models()
-        assert result == []
+    @respx.mock
+    async def test_raises_auth_error_on_401(self, openrouter_client):
+        respx.post("https://openrouter.ai/api/v1/completions").mock(
+            return_value=httpx.Response(401)
+        )
+        with pytest.raises(OpenRouterAuthError):
+            await openrouter_client.completion(self._request())
 
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_raises_api_error_on_400(self, openrouter_client):
+        respx.post("https://openrouter.ai/api/v1/completions").mock(
+            return_value=httpx.Response(400, json={"error": {"message": "bad"}})
+        )
+        with pytest.raises(OpenRouterAPIError):
+            await openrouter_client.completion(self._request())
 
 
 # ---------------------------------------------------------------------------
 # get_generation
 # ---------------------------------------------------------------------------
 
-class TestOpenRouterLLMServiceGetGeneration:
+class TestGetGeneration:
     """Test suite for get_generation method."""
 
-    @pytest.mark.asyncio
-    async def test_returns_dict(self, llm_service, mock_openrouter_client, generation_response_payload):
-        mock_openrouter_client.get_generation.return_value = generation_response_payload
-        result = await llm_service.get_generation("gen-abc123")
-        assert isinstance(result, dict)
-        assert result["id"] == "gen-abc123"
-        assert result["total_cost"] == 0.0012
+    def _response_body(self):
+        return {
+            "id": "gen-abc",
+            "model": "openai/gpt-4o",
+            "total_cost": 0.001,
+            "created_at": "2024-01-01T00:00:00Z",
+        }
 
     @pytest.mark.asyncio
-    async def test_passes_generation_id_to_client(self, llm_service, mock_openrouter_client, generation_response_payload):
-        mock_openrouter_client.get_generation.return_value = generation_response_payload
-        await llm_service.get_generation("gen-abc123")
-        mock_openrouter_client.get_generation.assert_called_once_with("gen-abc123")
+    @respx.mock
+    async def test_returns_generation_response(self, openrouter_client):
+        respx.get("https://openrouter.ai/api/v1/generation").mock(
+            return_value=httpx.Response(200, json=self._response_body())
+        )
+        result = await openrouter_client.get_generation("gen-abc")
+        assert result.id == "gen-abc"
+        assert result.total_cost == 0.001
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_passes_id_as_query_param(self, openrouter_client):
+        route = respx.get("https://openrouter.ai/api/v1/generation").mock(
+            return_value=httpx.Response(200, json=self._response_body())
+        )
+        await openrouter_client.get_generation("gen-abc")
+        assert "id=gen-abc" in str(route.calls[0].request.url)
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_raises_api_error_on_404(self, openrouter_client):
+        respx.get("https://openrouter.ai/api/v1/generation").mock(
+            return_value=httpx.Response(404, json={"error": {"message": "not found"}})
+        )
+        with pytest.raises(OpenRouterAPIError):
+            await openrouter_client.get_generation("bad-id")
+
+
+# ---------------------------------------------------------------------------
+# list_models
+# ---------------------------------------------------------------------------
+
+class TestListModels:
+    """Test suite for list_models method."""
+
+    def _response_body(self):
+        return {
+            "data": [
+                {"id": "openai/gpt-4o", "name": "GPT-4o"},
+                {"id": "anthropic/claude-3", "name": "Claude 3"},
+            ]
+        }
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_returns_models_response(self, openrouter_client):
+        respx.get("https://openrouter.ai/api/v1/models").mock(
+            return_value=httpx.Response(200, json=self._response_body())
+        )
+        result = await openrouter_client.list_models()
+        assert len(result.data) == 2
+        assert result.data[0].id == "openai/gpt-4o"
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_returns_empty_list_when_no_models(self, openrouter_client):
+        respx.get("https://openrouter.ai/api/v1/models").mock(
+            return_value=httpx.Response(200, json={"data": []})
+        )
+        result = await openrouter_client.list_models()
+        assert result.data == []
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_raises_api_error_on_500(self, openrouter_client):
+        respx.get("https://openrouter.ai/api/v1/models").mock(
+            return_value=httpx.Response(500)
+        )
+        with pytest.raises(OpenRouterAPIError):
+            await openrouter_client.list_models()
+
+
+# ---------------------------------------------------------------------------
+# list_model_endpoints
+# ---------------------------------------------------------------------------
+
+class TestListModelEndpoints:
+    """Test suite for list_model_endpoints method."""
+
+    def _response_body(self):
+        return {
+            "data": {
+                "endpoints": [
+                    {"name": "OpenAI", "model_id": "openai/gpt-4o", "model_name": "GPT-4o", "context_length": 128000, "max_completion_tokens": 4096},
+                    {"name": "Azure", "model_id": "openai/gpt-4o-azure", "model_name": "GPT-4o Azure", "context_length": 128000, "max_completion_tokens": 4096},
+                ]
+            }
+        }
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_returns_endpoints_response(self, openrouter_client):
+        respx.get("https://openrouter.ai/api/v1/models/openai/gpt-4o/endpoints").mock(
+            return_value=httpx.Response(200, json=self._response_body())
+        )
+        result = await openrouter_client.list_model_endpoints("openai/gpt-4o")
+        assert len(result.data.endpoints) == 2
+        assert result.data.endpoints[0].name == "OpenAI"
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_uses_correct_url_for_model_id(self, openrouter_client):
+        route = respx.get("https://openrouter.ai/api/v1/models/openai/gpt-4o/endpoints").mock(
+            return_value=httpx.Response(200, json=self._response_body())
+        )
+        await openrouter_client.list_model_endpoints("openai/gpt-4o")
+        assert route.called
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_raises_auth_error_on_401(self, openrouter_client):
+        respx.get("https://openrouter.ai/api/v1/models/openai/gpt-4o/endpoints").mock(
+            return_value=httpx.Response(401)
+        )
+        with pytest.raises(OpenRouterAuthError):
+            await openrouter_client.list_model_endpoints("openai/gpt-4o")
 
 
 # ---------------------------------------------------------------------------
 # get_credits
 # ---------------------------------------------------------------------------
 
-class TestOpenRouterLLMServiceGetCredits:
+class TestGetCredits:
     """Test suite for get_credits method."""
 
-    @pytest.mark.asyncio
-    async def test_returns_dict(self, llm_service, mock_openrouter_client, credits_response_payload):
-        mock_openrouter_client.get_credits.return_value = credits_response_payload
-        result = await llm_service.get_credits()
-        assert isinstance(result, dict)
-        assert result["remaining_credits"] == 94.5
+    def _response_body(self):
+        return {
+            "total_credits": 100.0,
+            "total_usage": 5.5,
+            "remaining_credits": 94.5,
+        }
 
     @pytest.mark.asyncio
-    async def test_reraises_openrouter_error(self, llm_service, mock_openrouter_client):
-        mock_openrouter_client.get_credits.side_effect = OpenRouterAPIError("error")
-        with pytest.raises(OpenRouterAPIError):
-            await llm_service.get_credits()
+    @respx.mock
+    async def test_returns_credits_response(self, openrouter_client):
+        respx.get("https://openrouter.ai/api/v1/credits").mock(
+            return_value=httpx.Response(200, json=self._response_body())
+        )
+        result = await openrouter_client.get_credits()
+        assert result.remaining_credits == 94.5
+        assert result.total_credits == 100.0
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_raises_auth_error_on_401(self, openrouter_client):
+        respx.get("https://openrouter.ai/api/v1/credits").mock(
+            return_value=httpx.Response(401)
+        )
+        with pytest.raises(OpenRouterAuthError):
+            await openrouter_client.get_credits()
+
+    @pytest.mark.asyncio
+    async def test_raises_timeout_error_on_timeout(self, openrouter_client, mocker):
+        mocker.patch.object(
+            openrouter_client, "_build_client",
+            side_effect=httpx.TimeoutException("timed out")
+        )
+        with pytest.raises(OpenRouterTimeoutError):
+            await openrouter_client.get_credits()
